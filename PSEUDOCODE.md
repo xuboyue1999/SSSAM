@@ -1,110 +1,114 @@
 # Method Pseudocode
 
-> Non-executable research pseudocode. This document exposes the conceptual pipeline only. It intentionally omits concrete classes, tensor dimensions, stage indices, layer counts, expert implementations, preprocessing constants, and checkpoint-loading details.
+> Non-executable research pseudocode for **S³AM: Adapting Single-Stream SAM for Unified Salient Object Detection**. This document exposes the conceptual data flow only. It intentionally omits concrete classes, tensor dimensions, stage schedules, layer counts, expert implementations, preprocessing constants, and checkpoint-loading details.
 
-## Algorithm 1: Reliability-Calibrated Frequency-Aware Multimodal SOD
+## Algorithm 1: Unified Single-Stream S³AM Forward Pass
 
 ```text
 INPUT:
     primary image X_rgb
-    auxiliary image X_aux                 # depth, thermal, or NIR
-    frozen pretrained segmentation encoder E
+    optional auxiliary image X_aux        # depth, thermal, or empty for RGB-only
+    modality indicator m                  # in {RGB, RGB-D, RGB-T}
+    frozen pretrained SAM 2.1 encoder E   # Hiera trunk + frozen patch embedding
 
 OUTPUT:
     salient-object probability map Y
-    auxiliary boundary prediction Y_edge
+    auxiliary boundary prediction Y_edge  # used during training
 
-1:  R <- PATCH_EMBED(X_rgb)
-2:  A <- PATCH_EMBED(X_aux)
-3:  R <- ADD_POSITION_ENCODING(R)
+    # 1. Shared Patch Embedding & Modality-Specific Stem
+1:  F_rgb <- FROZEN_PATCH_EMBED(X_rgb)
+2:  IF m == RGB THEN
+3:      X_aux_aligned <- ZERO_TENSOR
+4:  ELSE
+5:      X_aux_aligned <- MODALITY_RESIDUAL_STEM(X_aux, m)
+6:  END IF
+7:  F_aux <- FROZEN_PATCH_EMBED(X_aux_aligned)
 
-    # MoFE: modality-aware frequency extraction and early fusion
-4:  (R_low, R_high) <- FREQUENCY_DECOMPOSE(R)
-5:  (A_low, A_high) <- FREQUENCY_DECOMPOSE(A)
-6:  candidates <- {
-        MIX(R_low,  A_low),
-        MIX(R_low,  A_high),
-        MIX(R_high, A_low),
-        MIX(R_high, A_high)
+    # 2. MoSE: Mixture of Subband Experts (applied BEFORE positional encoding)
+8:  (R_low, R_high) <- HAAR_SWT_DECOMPOSE(F_rgb)
+9:  (A_low, A_high) <- HAAR_SWT_DECOMPOSE(F_aux)
+10: pairs <- {
+        CONCAT(R_low,  A_low),            # low-low
+        CONCAT(R_low,  A_high),           # low-high
+        CONCAT(R_high, A_low),            # high-low
+        CONCAT(R_high, A_high)            # high-high
     }
-7:  routing_weights <- FREQUENCY_ROUTER(candidates)
-8:  F_fused <- WEIGHTED_EXPERT_FUSION(candidates, routing_weights)
-9:  F_freq  <- SELECT_DETAIL_CARRYING_COMPONENT(candidates, routing_weights)
-10: R <- ENCODER_BLOCK(R + F_fused)
+11: routing_weights <- IMAGE_CONDITIONED_ROUTER(pairs)
+12: F_fused <- SUM_n routing_weights[n] * SUBBAND_EXPERT_n(pairs[n])
+13: F <- F_rgb + F_fused + POSITIONAL_ENCODING
 
-    # RCFA: recurrent propagation of calibrated frequency residuals
-11: FOR each subsequent encoder block b DO
-12:     IF b is a selected cross-stage adaptation location THEN
-13:         F_freq <- ALIGN_TO_CURRENT_STAGE(F_freq, R)
-14:         R_base <- LIGHTWEIGHT_BASE_ADAPTER(R)
-15:         R_freq <- LIGHTWEIGHT_FREQUENCY_ADAPTER(F_freq)
+    # 3. Auxiliary Wavelet Pyramid & Supervised Auxiliary Saliency Head
+14: {(A_s^L, A_s^H)}_{s=1..4} <- AUX_WAVELET_PYRAMID(X_aux_aligned)
+15: p_aux <- AUX_SALIENCY_HEAD(A_2^L, A_3^L, A_4^L)
+16: c_aux <- 1 - BINARY_ENTROPY(p_aux)
+17: (p_prior, c_prior) <- STOP_GRADIENT(p_aux, c_aux)
 
-            # Context gate: decide how much frequency information is useful
-16:         G_context <- CONTEXT_GATE(R, F_freq)
-
-            # Reliability gate: test cross-modal high-frequency agreement
-17:         H_rgb  <- HIGH_PASS(R)
-18:         H_freq <- HIGH_PASS(F_freq)
-19:         cues <- {
-                DIRECTIONAL_CONSISTENCY(H_rgb, H_freq),
-                ENERGY_BALANCE(H_rgb, H_freq),
-                NORMALIZED_DIFFERENCE(H_rgb, H_freq)
+    # 4. Frozen Hiera Backbone with Dense Mutual Reliability Adapters (MRAs)
+18: FOR each encoder block i across stages s = 1..4 DO
+19:     IF block i has an attached MRA THEN
+20:         E_i <- BOTTLENECK_DOWN(F)
+21:         (E_i^L, E_i^H) <- LOCAL_LOW_HIGH_SPLIT(E_i)
+22:         (A_i^L, A_i^H) <- ALIGN_AUX_BANDS(A_s^L, A_s^H)
+23:         cues <- {
+                BAND_COSINE_CONSISTENCY(E_i^L, A_i^L),
+                BAND_COSINE_CONSISTENCY(E_i^H, A_i^H),
+                SIGNED_ENERGY_DOMINANCE(E_i^L, A_i^L),
+                SIGNED_ENERGY_DOMINANCE(E_i^H, A_i^H),
+                HF_NORMALIZED_AGREEMENT(E_i^H, A_i^H),
+                LOCAL_CONTEXT_MAPS(E_i, A_i),
+                p_prior, c_prior
             }
-20:         G_reliable <- BOUNDED_RELIABILITY_GATE(cues)
-
-            # Residual calibration is initialized as a conservative update
-21:         R_calibrated <- R_base
-                              + LEARNABLE_SCALE
-                              * G_context
-                              * G_reliable
-                              * R_freq
-22:         R <- ENCODER_BLOCK_b(R + R_calibrated)
-23:         F_freq <- R_calibrated
-24:     ELSE
-25:         R <- ENCODER_BLOCK_b(R)
-26:     END IF
-27:     IF b ends an encoder stage THEN
-28:         APPEND(stage_features, R)
+24:         (g_rgb, g_lf, g_hf) <- SPATIAL_RELIABILITY_GATE(cues)
+25:         delta_F <- LEARNABLE_SCALE * UP_PROJECT(
+                g_rgb * E_i + lambda_l * g_lf * A_i^L + lambda_h * g_hf * A_i^H
+            )
+26:         F <- FROZEN_ENCODER_BLOCK_i(F + delta_F)
+27:     ELSE
+28:         F <- FROZEN_ENCODER_BLOCK_i(F)
 29:     END IF
-30: END FOR
+30:     IF block i ends stage s THEN APPEND(stage_features, F)
+31: END FOR
 
-    # Cross-scale refinement and structure-sensitive decoding
-31: pyramid <- CROSS_SCALE_EXPERT_REFINEMENT(stage_features)
-32: fpn_features <- PRETRAINED_NECK(pyramid)
-33: F_structure <- STATE_SPACE_DETAIL_DECODER(fpn_features)
-34: (Y_logits, Y_edge_logits) <- MASK_DECODER(
-        semantic_features = fpn_features,
-        structural_features = F_structure
+    # 5. HSSD: Hypernetwork-Guided Semantic-Structural Decoder & HR Refiner
+32: fpn_features <- TRAINABLE_FPN_NECK(stage_features)
+33: U_sam, mask_token <- SAM_SEMANTIC_BRANCH(fpn_features, MODALITY_PROMPT(m))
+34: U_str <- CONVNEXT_STRUCTURAL_BRANCH(fpn_features, GATED_HF_SKIPS(A_1^H, A_2^H))
+35: G_dec <- SPATIAL_FUSION_GATE(U_sam, U_str)
+36: U_fuse <- G_dec * U_sam + (1 - G_dec) * U_str
+37: coarse_logits <- HYPERNETWORK_MLP(mask_token)^T * U_fuse
+38: (Y_logits, Y_edge_logits) <- HR_BOUNDARY_REFINER(
+        coarse_logits, U_fuse, SHALLOW_RGB_FEATS(X_rgb), GATED_SHALLOW_AUX(X_aux_aligned)
     )
-35: Y      <- RESIZE_AND_ACTIVATE(Y_logits)
-36: Y_edge <- RESIZE_AND_ACTIVATE(Y_edge_logits)
-37: RETURN Y, Y_edge
+39: Y      <- UPSAMPLE_AND_SIGMOID(Y_logits)
+40: Y_edge <- UPSAMPLE_AND_SIGMOID(Y_edge_logits)
+41: RETURN Y, Y_edge
 ```
 
-## Algorithm 2: Training Objective
+## Algorithm 2: Unified Multi-Task Training Objective
 
 ```text
 INPUT:
-    predicted mask Y
-    predicted boundary Y_edge
-    binary saliency mask G
+    final prediction Y, intermediate predictions {Y_k}, boundary prediction Y_edge
+    auxiliary coarse prediction p_aux, MoSE routing weights alpha
+    binary ground-truth saliency mask G, modality indicator m
 
-1:  G_edge <- MORPHOLOGICAL_BOUNDARY(G)
-2:  L_region <- DICE_LOSS(Y, G) + IOU_LOSS(Y, G)
-3:  L_edge   <- DICE_LOSS(Y_edge, G_edge)
-4:  L_total  <- L_region + EDGE_WEIGHT * L_edge
-5:  UPDATE only the task-specific modules and the designated tunable
-    parameters of the pretrained model
+1:  w <- BOUNDARY_EMPHASIS_WEIGHT(G)
+2:  L_mask <- WEIGHTED_BCE(Y, G, w) + WEIGHTED_IOU(Y, G, w) + DICE_LOSS(Y, G)
+3:  L_ds   <- MEAN_k MASK_LOSS(Y_k, G, w)
+4:  G_edge <- MORPHOLOGICAL_BOUNDARY(G)
+5:  L_edge <- BCE_LOSS(Y_edge, G_edge) + DICE_LOSS(Y_edge, G_edge)
+6:  L_aux  <- BCE_DOMINANT_LOSS(p_aux, G) * (0.05 if m == RGB else 1.0)
+7:  L_lb   <- EXPERT_LOAD_BALANCE_PENALTY(alpha)
+8:  L_total <- L_mask + l1 * L_edge + l2 * L_ds + l3 * L_aux + l4 * L_lb
+9:  UPDATE only trainable adaptation modules, FPN neck, and active decoder parameters
 ```
 
-## Deliberately omitted from this preview
+## Deliberately Omitted from This Preview
 
 - Executable network definitions and package imports.
-- Exact channel widths, stage locations, expert architectures, and routing implementation.
-- Dataset loaders, augmentation, normalization, and resize policy.
-- Parameter-freezing rules and optimizer parameter groups.
-- Training schedules, initialization details, and checkpoint conversion.
-- Complete decoder implementation and inference/postprocessing code.
+- Exact channel widths, stage locations, expert architectures, LoRA placement, and routing details.
+- Dataset loaders, joint sampling ratios, augmentation, normalization, and resize policy.
+- Parameter-freezing schedules, optimizer parameter groups, EMA, and checkpoint merging.
+- Complete decoder implementation and inference/postprocessing scripts.
 
-These details are necessary to reproduce the model and will be provided with the full implementation release.
-
+These details will be released together with the full codebase and checkpoints upon acceptance.
